@@ -1,75 +1,138 @@
+
 # Cryptocurrency Pairs Trading: LSTM–XGBoost
 
-Research starter repository for the WQU MScFE690 project:
+## WQU MScFE690 Capstone Project
 
-**A Hybrid LSTM–XGBoost Framework for Cryptocurrency Pairs Trading: Evaluating Predictive Value, Hedge-Ratio Stability and Transaction Costs.**
+**Research title:** A Hybrid LSTM–XGBoost Framework for Cryptocurrency Pairs Trading: Evaluating Predictive Value, Hedge-Ratio Stability and Transaction Costs.
 
-## Governing research design
+## 1. Research Design
 
-- Market/data: Binance Spot hourly OHLCV.
-- Period: 1 January 2024–31 December 2025 (UTC).
-- Assets: `BTCUSDT`, `ETHUSDT`, `BNBUSDT`, `SOLUSDT`.
-- Predefined candidate pairs:
-  - BTCUSDT–ETHUSDT
-  - BTCUSDT–BNBUSDT
-  - ETHUSDT–BNBUSDT
-  - BTCUSDT–SOLUSDT
-  - ETHUSDT–SOLUSDT
-- Benchmarks: Z-score statistical strategy, LSTM-only, XGBoost-only and hybrid LSTM–XGBoost.
-- Main test: whether an out-of-sample LSTM forecast of next-hour spread change adds value to an otherwise comparable XGBoost classifier.
+This project investigates whether an LSTM forecast of next-hour changes in a cointegrated cryptocurrency spread adds predictive and economic value to XGBoost trading decisions after transaction costs, borrowing costs and risk constraints.
 
-## Repository status
+### Primary candidate
 
-This is an initial research-code scaffold. Modules are provided for data loading, pair screening, spread construction, model experiments and backtesting. **No profitability or model-performance result is claimed by this repository.** Run the data checks and screening on the downloaded data before reporting any empirical findings.
+- BTCUSDT–ETHUSDT on Binance Isolated Margin.
 
-## Quick start
+### Fallback asset universe
 
-Use Python 3.10 or 3.11.
+If BTC–ETH fails the pre-specified screening criteria, the following five USDT assets form the fallback universe:
 
-```bash
-python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# macOS/Linux:
-source .venv/bin/activate
+- BTCUSDT
+- ETHUSDT
+- BNBUSDT
+- XRPUSDT
+- SOLUSDT
 
-pip install -r requirements.txt
-```
+The five assets generate ten unique candidate pairs. The highest-liquidity pair that passes the statistical and stability requirements is selected. If no pair qualifies, the strategy remains flat.
 
-Download hourly candles from Binance public market data or use the Binance Spot public klines endpoint through the loader. Save one CSV per symbol in `data/raw/` using the naming convention:
+## 2. Data
 
-`BTCUSDT_1h_2024-01-01_2025-12-31.csv`
+- Exchange: Binance.
+- Data frequency: Hourly OHLCV.
+- Period: 1 January 2024 – 31 December 2025 (UTC).
+- Assets: BTC, ETH, BNB, XRP and SOL.
+- Data location: `data/`.
 
-Expected columns: `open_time`, `open`, `high`, `low`, `close`, `volume`. Timestamps must be UTC. Do not commit large raw datasets unless required; see `data/README.md`.
+The repository contains the five cleaned hourly CSV datasets. Data validation includes timestamp alignment, missing observations, duplicate timestamps and null values.
 
-## Run checks
+## 3. Walk-Forward Methodology
 
-```bash
-python -m src.data_loader --data-dir data/raw
-python -m src.pair_screening --data-dir data/raw --output results/pair_screening.csv
-```
+- Formation window: 90 days.
+- Test window: 7 days.
+- Advancement: 7 days.
+- First formation window: 1 January – 30 March 2024.
+- First test block begins: 31 March 2024.
+- Final untouched holdout: 3 October – 31 December 2025.
 
-The data loader validates timestamps and hourly frequency. The screening script reports Engle–Granger cointegration p-values, estimated hedge ratios, spread half-life and a simple rolling hedge-ratio stability measure. Screening rules and thresholds must be fixed using the project protocol before inspecting test-period outcomes.
+All pair selection, hedge-ratio estimation, feature scaling and model fitting must use information available before each test block. The final holdout is not used for model selection or tuning.
 
-## Important methodology safeguards
+## 4. Pair Screening
 
-1. Split data chronologically. Never randomly shuffle time-series observations.
-2. Estimate scalers, hedge ratios, labels and model parameters using training/formation data only.
-3. Generate LSTM predictions out-of-fold or walk-forward before using them as XGBoost features. Do not feed in-sample fitted predictions into the classifier.
-4. Apply multiple-testing correction to a clearly defined family of pair-window tests.
-5. Include fees and slippage in every strategy comparison.
-6. Binance Spot OHLCV does not, by itself, establish the availability or cost of shorting. Specify a supported short mechanism or report the limitation; do not silently assume cost-free short sales.
-7. Do not describe this scaffold as a completed or validated trading system.
+The screening procedure follows the approved research design:
 
-## Project layout
+1. Test BTC–ETH as the primary candidate.
+2. Check that both log-price series are I(1).
+3. Apply the Engle–Granger cointegration test at the 5% significance level.
+4. Estimate the hedge ratio using formation data only.
+5. Divide the formation period into three consecutive 30-day subwindows.
+6. Check hedge-ratio sign consistency and the 20% stability tolerance.
+7. Require a positive spread half-life not exceeding 168 hours.
+8. If BTC–ETH fails, screen the ten fallback pairs.
+9. Apply Benjamini–Hochberg false-discovery-rate adjustment at 5% across fallback tests.
+10. Select the highest-liquidity qualifying pair, or remain flat if none qualifies.
+
+## 5. Proposed Modelling Framework
+
+The planned modelling components are:
+
+- LSTM: forecast the next-hour change in the cointegrated spread.
+- XGBoost: classify trading actions using the LSTM forecast and other available features.
+- Hybrid model: combine the LSTM forecast with XGBoost trading decisions.
+
+The hybrid strategy will be compared with:
+
+- Cointegration z-score benchmark.
+- XGBoost-only model.
+- LSTM-only model.
+
+All strategies will use common execution-cost assumptions and risk controls.
+
+## 6. Transaction Costs and Risk Management
+
+The research evaluates:
+
+- Trading fees and slippage.
+- Borrowing interest.
+- Hedge-ratio instability and rebalancing costs.
+- Maximum holding period of 24 hours.
+- Spread stop at |z| = 3.
+- Exit when |z| ≤ 0.5.
+- Maximum equity drawdown circuit breaker of 10%.
+- Gross exposure capped at 1.0 times equity.
+
+Historical borrowing availability and rates may be incomplete. Where necessary, borrowing-cost scenarios will be disclosed.
+
+## 7. Repository Structure
 
 ```text
-data/       Data provenance and local-data instructions
-notebooks/  Reproducible data inspection notebook
-src/        Python source modules
-results/    Output location (generated results are not committed)
+crypto-pairs-trading-lstm-xgboost/
+│
+├── data/
+│   ├── BTCUSDT_1h_2024-01-01_2025-12-31.csv
+│   ├── ETHUSDT_1h_2024-01-01_2025-12-31.csv
+│   ├── BNBUSDT_1h_2024-01-01_2025-12-31.csv
+│   ├── XRPUSDT_1h_2024-01-01_2025-12-31.csv
+│   ├── SOLUSDT_1h_2024-01-01_2025-12-31.csv
+│   └── README.md
+│
+├── notebooks/
+├── results/
+├── src/
+│   ├── data_loader.py
+│   ├── pair_screening.py
+│   ├── spread_construction.py
+│   ├── lstm_model.py
+│   ├── xgboost_model.py
+│   ├── hybrid_model.py
+│   ├── backtesting.py
+│   └── performance_metrics.py
+│
+├── README.md
+└── requirements.txt
 ```
 
-## Data and reproducibility
+## 8. Implementation Status
 
-See `data/README.md`. Public historical market data is supplied by Binance. The project should retain download dates, source URLs, symbol, interval, timezone and file checksums for reproducibility.
+This repository is a research implementation in progress.
+
+The five-asset datasets and initial pair-screening scripts are included. The complete rolling walk-forward evaluation, LSTM and XGBoost training, hybrid strategy, and final performance assessment remain to be implemented and validated.
+
+No unverified trading performance or profitability claims are made.
+
+## 9. Reproducibility
+
+Python dependencies are listed in `requirements.txt`.
+
+Research outputs, screening results, model configurations and performance metrics will be stored in `results/`.
+
+The implementation will preserve chronological data separation and document the assumptions used in every experiment.
