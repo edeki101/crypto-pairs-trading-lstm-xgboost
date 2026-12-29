@@ -1,109 +1,394 @@
-"""Formation-sample pair screening utilities (not a trading signal)."""
+
+"""Formation-window screening for the five-asset crypto pairs universe.
+
+Primary candidate: BTCUSDT-ETHUSDT.
+Fallback universe: all ten unique pairs from BTC, ETH, BNB, XRP and SOL.
+
+This script screens one formation window only. It does not run the
+full rolling walk-forward backtest.
+"""
+
 from __future__ import annotations
 
 import argparse
 from itertools import combinations
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
-from statsmodels.tsa.stattools import coint
-from .data_loader import load_universe, SYMBOLS
+from statsmodels.tsa.stattools import adfuller, coint
 
-PREDEFINED_PAIRS = [
-    ("BTCUSDT", "ETHUSDT"),
-    ("BTCUSDT", "BNBUSDT"),
-    ("ETHUSDT", "BNBUSDT"),
-    ("BTCUSDT", "SOLUSDT"),
-    ("ETHUSDT", "SOLUSDT"),
-]
+try:
+    from .data_loader import load_all_assets, SYMBOLS
+except ImportError:
+    from data_loader import load_all_assets, SYMBOLS
 
 
-def estimate_spread(log_y: pd.Series, log_x: pd.Series):
-    """OLS hedge ratio for log prices; caller must pass formation data only."""
-    aligned = pd.concat([log_y, log_x], axis=1).dropna()
-    y, x = aligned.iloc[:, 0], aligned.iloc[:, 1]
-    fit = sm.OLS(y, sm.add_constant(x)).fit()
-    alpha, beta = float(fit.params.iloc[0]), float(fit.params.iloc[1])
-    spread = y - alpha - beta * x
-    return alpha, beta, spread
+PRIMARY_PAIR = ("BTCUSDT", "ETHUSDT")
+FALLBACK_PAIRS = list(combinations(SYMBOLS, 2))
+
+ALPHA = 0.05
+MAX_HALF_LIFE_HOURS = 168
+STABILITY_TOLERANCE = 0.20
+SUBWINDOW_DAYS = 30
 
 
-def half_life(spread: pd.Series) -> float:
-    """Estimate OU-style half-life from an AR(1) approximation; returns NaN if invalid."""
-    s = spread.dropna()
-    lagged = s.shift(1)
-    delta = s.diff()
-    reg = pd.concat([lagged.rename("lag"), delta.rename("delta")], axis=1).dropna()
-    if len(reg) < 20:
-        return float("nan")
-    fit = sm.OLS(reg["delta"], sm.add_constant(reg["lag"])).fit()
-    phi = float(fit.params.iloc[1])
-    if not np.isfinite(phi) or phi >= 0:
-        return float("nan")
-    value = -np.log(2) / phi
-    return float(value) if np.isfinite(value) and value > 0 else float("nan")
+def benjamini_hochberg(p_values):
+    """Return Benjamini-Hochberg adjusted p-values."""
+    p = np.asarray(p_values, dtype=float)
+    n = len(p)
+
+    order = np.argsort(p)
+    ranked = p[order]
+
+    adjusted = ranked * n / np.arange(1, n + 1)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    adjusted = np.clip(adjusted, 0, 1)
+
+    result = np.empty(n)
+    result[order] = adjusted
+    return result
 
 
-def rolling_beta_stability(log_y: pd.Series, log_x: pd.Series, window=24 * 14) -> float:
-    """Coefficient of variation of rolling hedge ratios; descriptive stability metric."""
-    aligned = pd.concat([log_y, log_x], axis=1).dropna()
-    betas = []
-    if len(aligned) < window:
-        return float("nan")
-    for end in range(window, len(aligned) + 1, max(1, window // 4)):
-        sample = aligned.iloc[end-window:end]
-        fit = sm.OLS(sample.iloc[:, 0], sm.add_constant(sample.iloc[:, 1])).fit()
-        betas.append(float(fit.params.iloc[1]))
-    arr = np.asarray(betas, dtype=float)
-    mean = np.mean(np.abs(arr))
-    if len(arr) < 2 or mean == 0:
-        return float("nan")
-    return float(np.std(arr, ddof=1) / mean)
+def integration_check(series):
+    """Check that log prices are I(1): level non-stationary,
+    first difference stationary.
+    """
+    series = series.dropna()
+
+    if len(series) < 100:
+        return False
+
+    try:
+        level_p = adfuller(series, regression="c", autolag="AIC")[1]
+        difference_p = adfuller(
+            series.diff().dropna(),
+            regression="c",
+            autolag="AIC"
+        )[1]
+
+        return level_p >= ALPHA and difference_p < ALPHA
+
+    except Exception:
+        return False
 
 
-def screen_pair(close_y: pd.Series, close_x: pd.Series) -> dict:
-    """Screen a single pair on the supplied formation sample."""
-    aligned = pd.concat([close_y.rename("y"), close_x.rename("x")], axis=1).dropna()
-    log_y, log_x = np.log(aligned["y"]), np.log(aligned["x"])
-    _, p_value, _ = coint(log_y, log_x, trend="c", autolag="aic")
-    alpha, beta, spread = estimate_spread(log_y, log_x)
-    return {
+def estimate_hedge_ratio(log_a, log_b):
+    """Estimate OLS hedge ratio using formation data only."""
+    aligned = pd.concat([log_a, log_b], axis=1).dropna()
+
+    if len(aligned) < 100:
+        return np.nan, None
+
+    model = sm.OLS(
+        aligned.iloc[:, 0],
+        sm.add_constant(aligned.iloc[:, 1])
+    ).fit()
+
+    beta = float(model.params.iloc[1])
+    spread = model.resid
+
+    return beta, spread
+
+
+def calculate_half_life(spread):
+    """Estimate mean-reversion half-life in hourly observations."""
+    spread = spread.dropna()
+
+    lagged = spread.shift(1).dropna()
+    changes = spread.diff().dropna()
+
+    aligned = pd.concat([changes, lagged], axis=1).dropna()
+
+    if len(aligned) < 100:
+        return np.nan
+
+    model = sm.OLS(
+        aligned.iloc[:, 0],
+        sm.add_constant(aligned.iloc[:, 1])
+    ).fit()
+
+    phi = float(model.params.iloc[1])
+
+    if phi >= 0 or phi <= -1:
+        return np.nan
+
+    return float(-np.log(2) / phi)
+
+
+def liquidity_score(data_a, data_b):
+    """Use the lower of the two assets' average quote turnover."""
+    turnover_a = (
+        data_a["close"] * data_a["volume"]
+    ).mean()
+
+    turnover_b = (
+        data_b["close"] * data_b["volume"]
+    ).mean()
+
+    return float(min(turnover_a, turnover_b))
+
+
+def screen_pair(
+    asset_a,
+    asset_b,
+    assets,
+    apply_bh=False
+):
+    """Screen one pair using a single formation window."""
+
+    a = assets[asset_a]
+    b = assets[asset_b]
+
+    aligned = pd.concat(
+        [
+            a["close"].rename("price_a"),
+            b["close"].rename("price_b")
+        ],
+        axis=1
+    ).dropna()
+
+    result = {
+        "asset_a": asset_a,
+        "asset_b": asset_b,
         "observations": len(aligned),
-        "engle_granger_pvalue": float(p_value),
-        "alpha": alpha,
-        "hedge_ratio_beta": beta,
-        "half_life_hours": half_life(spread),
-        "hedge_ratio_cv": rolling_beta_stability(log_y, log_x),
+        "i1_both": False,
+        "eg_p_value": np.nan,
+        "bh_adjusted_p": np.nan,
+        "hedge_ratio": np.nan,
+        "half_life_hours": np.nan,
+        "stability_pass": False,
+        "liquidity_score": np.nan,
+        "eligible": False,
+        "reason": ""
     }
 
+    if len(aligned) < 100:
+        result["reason"] = "Insufficient aligned observations"
+        return result
 
-def screen_universe(close_prices: dict[str, pd.Series], pairs=PREDEFINED_PAIRS) -> pd.DataFrame:
-    rows = []
-    for y_symbol, x_symbol in pairs:
-        metrics = screen_pair(close_prices[y_symbol], close_prices[x_symbol])
-        rows.append({"pair": f"{y_symbol}-{x_symbol}", **metrics})
-    return pd.DataFrame(rows)
+    log_a = np.log(aligned["price_a"])
+    log_b = np.log(aligned["price_b"])
+
+    i1_a = integration_check(log_a)
+    i1_b = integration_check(log_b)
+
+    result["i1_both"] = bool(i1_a and i1_b)
+
+    if not result["i1_both"]:
+        result["reason"] = "Both price series do not pass I(1) checks"
+        return result
+
+    try:
+        eg_stat, eg_p, critical_values = coint(
+            log_a,
+            log_b,
+            trend="c",
+            autolag="aic"
+        )
+        result["eg_p_value"] = float(eg_p)
+
+    except Exception:
+        result["reason"] = "Engle-Granger test failed"
+        return result
+
+    beta, spread = estimate_hedge_ratio(log_a, log_b)
+
+    result["hedge_ratio"] = beta
+
+    if spread is None:
+        result["reason"] = "Hedge-ratio estimation failed"
+        return result
+
+    result["half_life_hours"] = calculate_half_life(spread)
+
+    # Check three consecutive 30-day subwindows.
+    full_beta = beta
+    subwindow_betas = []
+
+    for i in range(3):
+        start = aligned.index.min() + pd.Timedelta(days=30 * i)
+        end = start + pd.Timedelta(days=30)
+
+        sub = aligned.loc[
+            (aligned.index >= start) &
+            (aligned.index < end)
+        ]
+
+        if len(sub) < 100:
+            subwindow_betas = []
+            break
+
+        sub_beta, _ = estimate_hedge_ratio(
+            np.log(sub["price_a"]),
+            np.log(sub["price_b"])
+        )
+
+        subwindow_betas.append(sub_beta)
+
+    stability_pass = False
+
+    if len(subwindow_betas) == 3 and full_beta != 0:
+        same_sign = all(
+            np.sign(x) == np.sign(full_beta)
+            for x in subwindow_betas
+        )
+
+        within_tolerance = all(
+            abs(x - full_beta) / abs(full_beta)
+            <= STABILITY_TOLERANCE
+            for x in subwindow_betas
+        )
+
+        stability_pass = same_sign and within_tolerance
+
+    result["stability_pass"] = bool(stability_pass)
+
+    result["liquidity_score"] = liquidity_score(
+        a.loc[aligned.index],
+        b.loc[aligned.index]
+    )
+
+    return result
+
+
+def run_screen(assets):
+    """Test BTC-ETH first, then the ten-pair fallback universe."""
+
+    print("\nPRIMARY SCREEN: BTCUSDT-ETHUSDT")
+
+    primary = screen_pair(
+        PRIMARY_PAIR[0],
+        PRIMARY_PAIR[1],
+        assets
+    )
+
+    primary["eligible"] = bool(
+        primary["i1_both"]
+        and primary["eg_p_value"] < ALPHA
+        and np.isfinite(primary["half_life_hours"])
+        and 0 < primary["half_life_hours"] <= MAX_HALF_LIFE_HOURS
+        and primary["stability_pass"]
+    )
+
+    if primary["eligible"]:
+        primary["selection_status"] = "PRIMARY QUALIFIED"
+        print("BTC-ETH qualifies. Fallback screening not required.")
+        return pd.DataFrame([primary])
+
+    primary["selection_status"] = "PRIMARY FAILED"
+    print("BTC-ETH did not qualify. Running fallback screen.")
+
+    rows = [
+        screen_pair(a, b, assets)
+        for a, b in FALLBACK_PAIRS
+    ]
+
+    # BH adjustment is applied across the ten fallback tests.
+    valid_p = [
+        i for i, row in enumerate(rows)
+        if np.isfinite(row["eg_p_value"])
+    ]
+
+    if valid_p:
+        adjusted = benjamini_hochberg(
+            [rows[i]["eg_p_value"] for i in valid_p]
+        )
+
+        for i, adj_p in zip(valid_p, adjusted):
+            rows[i]["bh_adjusted_p"] = float(adj_p)
+
+    for row in rows:
+        row["eligible"] = bool(
+            row["i1_both"]
+            and np.isfinite(row["bh_adjusted_p"])
+            and row["bh_adjusted_p"] < ALPHA
+            and np.isfinite(row["half_life_hours"])
+            and 0 < row["half_life_hours"] <= MAX_HALF_LIFE_HOURS
+            and row["stability_pass"]
+        )
+
+        row["selection_status"] = (
+            "FALLBACK QUALIFIED" if row["eligible"]
+            else "FALLBACK FAILED"
+        )
+
+    results = pd.DataFrame(rows)
+
+    # Highest-liquidity qualifying pair is selected.
+    qualified = results[results["eligible"]].sort_values(
+        "liquidity_score",
+        ascending=False
+    )
+
+    if not qualified.empty:
+        selected = qualified.index[0]
+        results.loc[selected, "selection_status"] = (
+            "SELECTED FALLBACK"
+        )
+        print(
+            "\nSelected fallback:",
+            results.loc[selected, "asset_a"],
+            "-",
+            results.loc[selected, "asset_b"]
+        )
+    else:
+        print("\nNo fallback pair qualified. Strategy remains flat.")
+
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", default="data/raw")
-    parser.add_argument("--output", default="results/pair_screening.csv")
-    parser.add_argument("--formation-end", default=None,
-                        help="Optional exclusive UTC end timestamp for formation sample.")
+
+    parser.add_argument(
+        "--formation-start",
+        default="2024-01-01"
+    )
+
+    parser.add_argument(
+        "--formation-end",
+        default="2024-03-31",
+        help="Exclusive end date; default covers Jan 1 to Mar 30."
+    )
+
+    parser.add_argument(
+        "--output",
+        default="results/pair_screening.csv"
+    )
+
     args = parser.parse_args()
-    universe = load_universe(args.data_dir)
-    closes = {s: df["close"] for s, df in universe.items()}
-    if args.formation_end:
-        end = pd.Timestamp(args.formation_end, tz="UTC")
-        closes = {s: series.loc[series.index < end] for s, series in closes.items()}
-    result = screen_universe(closes)
+
+    print("Loading five cryptocurrency datasets...")
+    assets = load_all_assets()
+
+    start = pd.Timestamp(args.formation_start, tz="UTC")
+    end = pd.Timestamp(args.formation_end, tz="UTC")
+
+    formation_assets = {}
+
+    for symbol, df in assets.items():
+        formation_assets[symbol] = df.loc[
+            (df.index >= start) &
+            (df.index < end)
+        ].copy()
+
+        print(
+            symbol,
+            len(formation_assets[symbol]),
+            "formation observations"
+        )
+
+    results = run_screen(formation_assets)
+
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    result.to_csv(output, index=False)
-    print(result.to_string(index=False))
-    print(f"\nSaved: {output}")
+    results.to_csv(output, index=False)
+
+    print("\nScreening results:")
+    print(results.to_string(index=False))
+    print(f"\nSaved to: {output}")
 
 
 if __name__ == "__main__":
