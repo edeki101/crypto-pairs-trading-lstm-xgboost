@@ -39,6 +39,9 @@ def benjamini_hochberg(p_values):
     p = np.asarray(p_values, dtype=float)
     n = len(p)
 
+    if n == 0:
+        return np.array([], dtype=float)
+
     order = np.argsort(p)
     ranked = p[order]
 
@@ -130,12 +133,60 @@ def liquidity_score(data_a, data_b):
     return float(min(turnover_a, turnover_b))
 
 
-def screen_pair(
-    asset_a,
-    asset_b,
-    assets,
-    apply_bh=False
-):
+def calculate_stability(aligned, full_beta):
+    """Test beta sign and +/-20% deviation across three 30-day windows.
+
+    The three subwindows are anchored to the start of the supplied
+    90-day formation data. The small numerical allowance avoids
+    floating-point boundary errors at exactly 20%.
+    """
+    subwindow_betas = []
+    formation_start = aligned.index.min()
+
+    for i in range(3):
+        start = formation_start + pd.Timedelta(days=SUBWINDOW_DAYS * i)
+        end = start + pd.Timedelta(days=SUBWINDOW_DAYS)
+
+        sub = aligned.loc[
+            (aligned.index >= start) &
+            (aligned.index < end)
+        ]
+
+        if len(sub) < 100:
+            return False
+
+        sub_beta, _ = estimate_hedge_ratio(
+            np.log(sub["price_a"]),
+            np.log(sub["price_b"])
+        )
+
+        if not np.isfinite(sub_beta):
+            return False
+
+        subwindow_betas.append(float(sub_beta))
+
+    if not np.isfinite(full_beta) or full_beta == 0:
+        return False
+
+    same_sign = all(
+        np.sign(sub_beta) == np.sign(full_beta)
+        for sub_beta in subwindow_betas
+    )
+
+    deviations = [
+        abs(sub_beta - full_beta) / abs(full_beta)
+        for sub_beta in subwindow_betas
+    ]
+
+    within_tolerance = all(
+        deviation <= STABILITY_TOLERANCE + 1e-12
+        for deviation in deviations
+    )
+
+    return bool(same_sign and within_tolerance)
+
+
+def screen_pair(asset_a, asset_b, assets):
     """Screen one pair using a single formation window."""
 
     a = assets[asset_a]
@@ -181,7 +232,7 @@ def screen_pair(
         return result
 
     try:
-        eg_stat, eg_p, critical_values = coint(
+        _, eg_p, _ = coint(
             log_a,
             log_b,
             trend="c",
@@ -197,53 +248,14 @@ def screen_pair(
 
     result["hedge_ratio"] = beta
 
-    if spread is None:
+    if spread is None or not np.isfinite(beta):
         result["reason"] = "Hedge-ratio estimation failed"
         return result
 
     result["half_life_hours"] = calculate_half_life(spread)
 
-    # Check three consecutive 30-day subwindows.
-    full_beta = beta
-    subwindow_betas = []
-
-    for i in range(3):
-        start = aligned.index.min() + pd.Timedelta(days=30 * i)
-        end = start + pd.Timedelta(days=30)
-
-        sub = aligned.loc[
-            (aligned.index >= start) &
-            (aligned.index < end)
-        ]
-
-        if len(sub) < 100:
-            subwindow_betas = []
-            break
-
-        sub_beta, _ = estimate_hedge_ratio(
-            np.log(sub["price_a"]),
-            np.log(sub["price_b"])
-        )
-
-        subwindow_betas.append(sub_beta)
-
-    stability_pass = False
-
-    if len(subwindow_betas) == 3 and full_beta != 0:
-        same_sign = all(
-            np.sign(x) == np.sign(full_beta)
-            for x in subwindow_betas
-        )
-
-        within_tolerance = all(
-            abs(x - full_beta) / abs(full_beta)
-            <= STABILITY_TOLERANCE
-            for x in subwindow_betas
-        )
-
-        stability_pass = same_sign and within_tolerance
-
-    result["stability_pass"] = bool(stability_pass)
+    # Corrected hedge-ratio stability calculation.
+    result["stability_pass"] = calculate_stability(aligned, beta)
 
     result["liquidity_score"] = liquidity_score(
         a.loc[aligned.index],
@@ -266,6 +278,7 @@ def run_screen(assets):
 
     primary["eligible"] = bool(
         primary["i1_both"]
+        and np.isfinite(primary["eg_p_value"])
         and primary["eg_p_value"] < ALPHA
         and np.isfinite(primary["half_life_hours"])
         and 0 < primary["half_life_hours"] <= MAX_HALF_LIFE_HOURS
@@ -285,7 +298,7 @@ def run_screen(assets):
         for a, b in FALLBACK_PAIRS
     ]
 
-    # BH adjustment is applied across the ten fallback tests.
+    # Apply Benjamini-Hochberg adjustment across valid fallback tests.
     valid_p = [
         i for i, row in enumerate(rows)
         if np.isfinite(row["eg_p_value"])
@@ -324,9 +337,7 @@ def run_screen(assets):
 
     if not qualified.empty:
         selected = qualified.index[0]
-        results.loc[selected, "selection_status"] = (
-            "SELECTED FALLBACK"
-        )
+        results.loc[selected, "selection_status"] = "SELECTED FALLBACK"
         print(
             "\nSelected fallback:",
             results.loc[selected, "asset_a"],
